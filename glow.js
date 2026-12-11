@@ -115,13 +115,13 @@ void main() {
   o = c;
 }`,
   composite: HEADER + `
-uniform sampler2D ink, b1, b2, b3;
-uniform float bloom;
+uniform sampler2D ink, b1, b2, b3, mask;
+uniform float bloom, occl;
 void main() {
   vec3 c = texture(ink, uv).rgb;
   c += bloom * (texture(b1, uv).rgb * 0.6 + texture(b2, uv).rgb * 0.5 + texture(b3, uv).rgb * 0.4);
   c = vec3(1.0) - exp(-c * 1.2);   // トーンマップ：重なるほど明るくなるが、白飛びはなめらか
-  o = vec4(c, 1.0);
+  o = vec4(c * (1.0 - texture(mask, uv).a * occl), 1.0);   // 人物マスクのところは光を隠す
 }`,
 };
 
@@ -161,6 +161,7 @@ export class Glow {
     this.canvas = canvas;
     const gl = (this.gl = canvas.getContext("webgl2", { premultipliedAlpha: false, preserveDrawingBuffer: true, antialias: false, alpha: false }));
     if (!gl) throw new Error("WebGL2 に対応していません");
+    this.backend = "webgl2";
     this.hdr = !!gl.getExtension("EXT_color_buffer_float");
     gl.getExtension("OES_texture_float_linear");
     this.fmt = this.hdr ? { internal: gl.RGBA16F, type: gl.HALF_FLOAT } : { internal: gl.RGBA8, type: gl.UNSIGNED_BYTE };
@@ -182,6 +183,13 @@ export class Glow {
     this.emptyVao = gl.createVertexArray();
     this.adds = []; this.erases = []; this.splats = [];
     this.time = 0;
+    // 人物マスク（1x1 の透明で初期化）
+    this.maskTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+      gl.texParameteri(gl.TEXTURE_2D, k, v);
+    this.hasMask = false;
   }
 
   program(vsSrc, fsSrc) {
@@ -269,7 +277,19 @@ export class Glow {
     }
   }
   // 流体に力を加える（point: 0..1 の uv、force: 流体テクセル/秒）
-  splat(point, force) { this.splats.push({ point, force }); }
+  // 流体に力を加える（point: 0..1、y 下向き / force: 流体テクセル/秒、y 下向き）。GL のテクスチャは y 上向きなので反転する
+  splat(point, force) { this.splats.push({ point: [point[0], 1 - point[1]], force: [force[0], -force[1]] }); }
+
+  // 人物マスク（アルファ＝人物らしさ）。null でオフ
+  setMask(canvas) {
+    if (!canvas || !canvas.width) { this.hasMask = false; return; }
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);   // キャンバスの上端を、y 上向きのテクスチャの上端へ
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    this.hasMask = true;
+  }
 
   drawSegments(list, erase) {
     if (!list.length) return;
@@ -310,7 +330,7 @@ export class Glow {
     this.vel.swap();
   }
 
-  // p: { life(秒, Infinity 可), flow(0 滲む / 1 ノイズ / 2 流体), flowAmt, spread, bloom }
+  // p: { life(秒, Infinity 可), flow(0 滲む / 1 ノイズ / 2 流体), flowAmt, spread, bloom, occl(0..1) }
   frame(dt, p) {
     const gl = this.gl;
     this.time += dt;
@@ -337,6 +357,7 @@ export class Glow {
       this.run(this.P.blur, lv.r, { src: lv.w, dir: [0, 1 / lv.r.h] });
       src = lv.r;
     }
-    this.run(this.P.composite, null, { ink: this.ink.r, b1: this.bl[0].r, b2: this.bl[1].r, b3: this.bl[2].r, bloom: p.bloom });
+    this.run(this.P.composite, null, { ink: this.ink.r, b1: this.bl[0].r, b2: this.bl[1].r, b3: this.bl[2].r, bloom: p.bloom,
+      mask: { t: this.maskTex }, occl: this.hasMask ? p.occl || 0 : 0 });
   }
 }
